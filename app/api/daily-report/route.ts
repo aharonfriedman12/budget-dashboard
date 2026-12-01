@@ -15,12 +15,12 @@ export const maxDuration = 30;
 
 const GEMINI_TIMEOUT_MS = 10_000;
 
-async function aiLayer(input: Record<string, unknown>): Promise<{ text: string | null; note: string }> {
-  const key = process.env.GEMINI_API_KEY;
-  if (!key) return { text: null, note: 'אין GEMINI_API_KEY' };
-  const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+// מודל ראשי, ובמקרה של עומס (503/429/500) ניסיון אחד במודל חלופי — הכל בתוך תקציב של 10 שניות
+const FALLBACK_MODEL = 'gemini-3.6-flash';
+
+async function callGemini(model: string, key: string, input: Record<string, unknown>, timeoutMs: number) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
       method: 'POST',
@@ -32,18 +32,42 @@ async function aiLayer(input: Record<string, unknown>): Promise<{ text: string |
       }),
       signal: controller.signal,
     });
-    if (!res.ok) return { text: null, note: `Gemini ${res.status}` };
+    if (!res.ok) return { status: res.status, raw: null as string | null };
     const json = await res.json();
     const raw: string = (json?.candidates?.[0]?.content?.parts || [])
       .map((p: { text?: string; thought?: boolean }) => (p.thought ? '' : p.text || '')).join('').trim();
-    const check = validateAiText(raw, input);
-    if (!check.ok) return { text: null, note: `שכבת AI נזרקה: ${check.reason}` };
-    return { text: check.text, note: 'ok' };
-  } catch (e: any) {
-    return { text: null, note: e?.name === 'AbortError' ? 'Gemini timeout' : `Gemini error: ${e?.message}` };
+    return { status: 200, raw };
   } finally {
     clearTimeout(timer);
   }
+}
+
+async function aiLayer(input: Record<string, unknown>): Promise<{ text: string | null; note: string }> {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) return { text: null, note: 'אין GEMINI_API_KEY' };
+  const primary = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const models = primary === FALLBACK_MODEL ? [primary] : [primary, FALLBACK_MODEL];
+  const deadline = Date.now() + GEMINI_TIMEOUT_MS;
+  const notes: string[] = [];
+  for (const model of models) {
+    const left = deadline - Date.now();
+    if (left < 1500) { notes.push('timeout'); break; }
+    try {
+      const r = await callGemini(model, key, input, left);
+      if (r.status !== 200 || !r.raw) {
+        notes.push(`${model} ${r.status}`);
+        if ([429, 500, 503].includes(r.status)) continue; // עומס — מנסים מודל חלופי
+        break;
+      }
+      const check = validateAiText(r.raw, input);
+      if (!check.ok) return { text: null, note: `שכבת AI נזרקה (${model}): ${check.reason}` };
+      return { text: check.text, note: model === primary ? 'ok' : `ok (${model})` };
+    } catch (e: any) {
+      notes.push(e?.name === 'AbortError' ? `${model} timeout` : `${model} error: ${e?.message}`);
+      break;
+    }
+  }
+  return { text: null, note: `Gemini: ${notes.join(' | ')}` };
 }
 
 async function sendTelegram(text: string) {
