@@ -61,8 +61,10 @@ H2: =ARRAYFORMULA(IF(A2:A="",, IF(G2:G<EOMONTH(TODAY(),-1)+1, "סגור", IF(G2:
 
 | קובץ | תפקיד |
 |---|---|
-| `app/api/budget/route.ts` | GET. קורא 4 לשוניות. `?month=MM-YYYY` לחודש שעבר (נתונים מהארכיון). מחזיר: categories (target/spent/left/avg/carry/pct), totals, recentTransactions (כל העסקאות, עם category), monthTransactions + monthTotal (חודש נבחר), currentMonth/nextMonth/selectedMonth/isPastMonth/availableMonths, targets לחודש הנוכחי והבא. חודשים מחושבים לפי שעון ישראל (השרת ב-UTC). |
+| `app/api/budget/route.ts` | GET, שכבה דקה מעל `lib/budget.ts`. קורא 4 לשוניות. `?month=MM-YYYY` לחודש שעבר (נתונים מהארכיון). מחזיר: categories (target/spent/left/avg/carry/pct), totals, recentTransactions (כל העסקאות, עם category), monthTransactions + monthTotal (חודש נבחר), currentMonth/nextMonth/selectedMonth/isPastMonth/availableMonths, targets לחודש הנוכחי והבא. חודשים מחושבים לפי שעון ישראל (השרת ב-UTC). |
 | `app/api/next-month/route.ts` | POST `{month, targets}`. מוצא שורת חודש ב-`יעדים_חודשיים` ומעדכן אותה (A:G), אחרת מוסיף. מאמת קלט, מחזיר `mode: updated/created`. |
+| `lib/budget.ts` | **מקור החישוב היחיד.** `fetchBudgetSheets()` (קריאת כל הלשוניות) + `buildBudget(sheets, month)` (כל חישובי הדשבורד). הדשבורד והדוח היומי משתמשים בו — אין חישוב מקביל. |
+| `app/api/daily-report/route.ts` + `lib/daily-report.ts` | הודעת בוקר בטלגרם (מפרט: `docs/DAILY_REPORT.md`). Vercel Cron `30 5 * * *` (07:30 חורף) ב-`vercel.json`. ב-1 לחודש: סגירת החודש הקודם (ארכיון + ניודים, יעד מעודכן, התראת "מקבלת ניודים שוב ושוב"). שכבת Gemini (ברירת מחדל `gemini-3.8-flash`, עקיפה ב-`GEMINI_MODEL`) — כל מספר בטקסט חייב להופיע בקלט, אחרת השכבה נזרקת; כשל/10 שניות = נשלח בלי AI. דורש `Authorization: Bearer CRON_SECRET`; שולח רק כש-`DAILY_REPORT_ENABLED=true`; `?dry=1` מחזיר את ההודעה בלי לשלוח, `?mode=daily|closing` לבדיקה. הקשר קבוע: `config/report-context.json`. |
 | `app/api/transfer/route.ts` | POST `{from, to, amount, reason}`. אוכף בשרת: יום 15/16/25/26 בשעון ישראל, קטגוריות שונות וקיימות, סכום > 0 ועד 20% מהיתרה העדכנית של המקור (`סיכום_מצב!D`). מוסיף שורה ל-`ניודים`. |
 | `app/page.tsx` | כל ה-UI (קומפוננטת client אחת). |
 | `app/layout.tsx`, `app/manifest.ts`, `app/icon.png`, `app/apple-icon.png`, `public/icon-*.png` | שם "תקציב אישי", PWA (הוספה למסך הבית), אייקון ₪. |
@@ -80,8 +82,8 @@ H2: =ARRAYFORMULA(IF(A2:A="",, IF(G2:G<EOMONTH(TODAY(),-1)+1, "סגור", IF(G2:
 - הגדרות: **Store incomplete executions = Yes** (שגיאה לא מכבה את התרחיש).
 - עלות: ~9 קרדיטים להודעה (~300/חודש מתוך 1,000 בחבילה החינמית). **מגבלה: 2 תרחישים פעילים, שניהם תפוסים** (Budget Tracker + הזמנות אתר).
 
-## 5. קטגוריות — מופיעות ב-5 מקומות
-גיליון (כותרות `יעדים_חודשיים` + `סיכום_מצב`; שמות בלשונית `ניודים` חייבים להתאים), `api/budget/route.ts` (אייקונים + TARGET_KEYS), `api/next-month/route.ts` (KEYS), `page.tsx` (תוויות חלון היעדים), פרומפט Gemini ב-Make. שינוי קטגוריה = לעדכן את כולם (או קודם לאחד לקריאה מהגיליון).
+## 5. קטגוריות — מופיעות ב-6 מקומות
+גיליון (כותרות `יעדים_חודשיים` + `סיכום_מצב`; שמות בלשונית `ניודים` חייבים להתאים), `lib/budget.ts` (אייקונים + TARGET_KEYS), `lib/daily-report.ts` (CATS: אייקון ותווית בהודעת הטלגרם), `api/next-month/route.ts` (KEYS), `page.tsx` (תוויות חלון היעדים), פרומפט Gemini ב-Make. שינוי קטגוריה = לעדכן את כולם (או קודם לאחד לקריאה מהגיליון).
 
 ## 6. עבודה ופריסה
 ```
@@ -106,9 +108,9 @@ git add . && git commit -m "..." && git push   # Vercel מפרסם תוך ~דק�
 1. **יעדים מוצעים עם בלמים** (ראשון — לפני קביעת יעדי דצמבר): הצעה לפי ממוצע 3 חודשים (לא החודש הטוב ביותר), ירידה של עד ~10% בחודש, רצפה לכל קטגוריה שאהרון קובע. ליד כל שדה: ביצוע בחודש שעבר + ממוצע.
 2. **התראות דו-כיווניות בטלגרם:** "עברת 85%/100%" + "חרגת בקטגוריה 2 מתוך 3 חודשים — היעד כנראה נמוך מדי".
 3. **קופה לחופשות ומתנות (sinking fund):** סכום חודשי קבוע מצטבר; חופשה יורדת מהקופה ולא נראית כחריגה. היתרה הנגררת מצטברת רק בקטגוריה הזו — בשאר נשארת מידע בלבד.
-4. **סיכום חודשי בטלגרם ב-1 לחודש** (Vercel Cron + Telegram API, בלי Make).
+4. ~~סיכום חודשי בטלגרם ב-1 לחודש~~ — בוצע 1.12.2026 כחלק מהודעת הבוקר היומית.
 5. **גרף מגמה לקטגוריה** (מדצמבר 2026).
-6. **סיכום חודשי:** להוסיף התראה "קטגוריה קיבלה ניוד 2 מתוך 3 חודשים — כנראה היעד נמוך" (לא בכרטיס).
+6. ~~התראת "קטגוריה קיבלה ניוד 2 מתוך 3 חודשים"~~ — בוצע בסיכום הסגירה של ה-1 לחודש.
 7. עריכה/מחיקה של עסקה מהאפליקציה — עדיפות נמוכה, מחייב קודם הגנה בסיסית על האתר.
 
 **השוואה למובילות (YNAB, Monarch, Copilot, RiseUp):** הפיצ'רים 1–5 הם רמת בסיס אצלן. היתרון כאן: רישום ידני בטלגרם (מודעות), בעלות על הנתונים, התאמה מלאה, עלות 0. פערים: אין סנכרון בנק/אשראי, אין תכנון הוצאות לא-קבועות, אין זיהוי מנויים.

@@ -1,0 +1,103 @@
+import { NextResponse } from 'next/server';
+import { fetchBudgetSheets } from '@/lib/budget';
+import {
+  buildReport, israelDate, validateAiText, AI_SYSTEM_PROMPT, DASHBOARD_URL,
+} from '@/lib/daily-report';
+
+// הודעת בוקר יומית בטלגרם. מופעל ע"י Vercel Cron (vercel.json) ב-07:30 שעון ישראל.
+// מפרט: docs/DAILY_REPORT.md. קריאה בלבד מהגיליון; לא עובר דרך Make.
+//
+// פרמטרים (כולם דורשים את הסוד):
+//   ?dry=1               מחזיר את ההודעה כ-JSON בלי לשלוח לטלגרם
+//   ?mode=daily|closing  כופה סוג הודעה (לבדיקה)
+export const dynamic = 'force-dynamic';
+export const maxDuration = 30;
+
+const GEMINI_TIMEOUT_MS = 10_000;
+
+async function aiLayer(input: Record<string, unknown>): Promise<{ text: string | null; note: string }> {
+  const key = process.env.GEMINI_API_KEY;
+  if (!key) return { text: null, note: 'אין GEMINI_API_KEY' };
+  const model = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+  try {
+    const res = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: AI_SYSTEM_PROMPT }] },
+        contents: [{ role: 'user', parts: [{ text: JSON.stringify(input) }] }],
+        generationConfig: { temperature: 0.4, maxOutputTokens: 2048 },
+      }),
+      signal: controller.signal,
+    });
+    if (!res.ok) return { text: null, note: `Gemini ${res.status}` };
+    const json = await res.json();
+    const raw: string = (json?.candidates?.[0]?.content?.parts || [])
+      .map((p: { text?: string; thought?: boolean }) => (p.thought ? '' : p.text || '')).join('').trim();
+    const check = validateAiText(raw, input);
+    if (!check.ok) return { text: null, note: `שכבת AI נזרקה: ${check.reason}` };
+    return { text: check.text, note: 'ok' };
+  } catch (e: any) {
+    return { text: null, note: e?.name === 'AbortError' ? 'Gemini timeout' : `Gemini error: ${e?.message}` };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function sendTelegram(text: string) {
+  const token = process.env.TELEGRAM_BOT_TOKEN;
+  const chatId = process.env.TELEGRAM_CHAT_ID;
+  if (!token || !chatId) throw new Error('חסרים TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID');
+  const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ chat_id: chatId, text, disable_web_page_preview: true }),
+  });
+  if (!res.ok) throw new Error(`Telegram ${res.status}: ${(await res.text()).slice(0, 200)}`);
+}
+
+export async function GET(request: Request) {
+  // הרשאה: Vercel Cron שולח Authorization: Bearer <CRON_SECRET> אוטומטית
+  const secret = process.env.CRON_SECRET;
+  if (!secret) return NextResponse.json({ error: 'CRON_SECRET לא מוגדר' }, { status: 500 });
+  if (request.headers.get('authorization') !== `Bearer ${secret}`) {
+    return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
+  }
+
+  const url = new URL(request.url);
+  const dry = url.searchParams.get('dry') === '1';
+  const modeParam = url.searchParams.get('mode');
+  const mode = modeParam === 'daily' || modeParam === 'closing' ? modeParam : undefined;
+
+  if (!dry && process.env.DAILY_REPORT_ENABLED !== 'true') {
+    console.log('[daily-report] disabled (DAILY_REPORT_ENABLED != true)');
+    return NextResponse.json({ skipped: true, reason: 'DAILY_REPORT_ENABLED אינו true' });
+  }
+
+  let report;
+  try {
+    const sheets = await fetchBudgetSheets();
+    report = buildReport(sheets, israelDate(), mode);
+  } catch (e: any) {
+    const msg = `⚠️ הדוח היומי נכשל: ${String(e?.message || e).slice(0, 150)}`;
+    console.error('[daily-report] data error', e);
+    if (!dry) { try { await sendTelegram(msg); } catch (te) { console.error('[daily-report] telegram error', te); } }
+    return NextResponse.json({ error: msg }, { status: 500 });
+  }
+
+  const ai = await aiLayer(report.aiInput);
+  const text = [report.text, ...(ai.text ? ['', `🧠 ${ai.text}`] : []), '', `🔗 ${DASHBOARD_URL}`].join('\n');
+  console.log(`[daily-report] kind=${report.kind} ai=${ai.note}`);
+
+  if (dry) return NextResponse.json({ kind: report.kind, ai: ai.note, text, aiInput: report.aiInput });
+
+  try {
+    await sendTelegram(text);
+  } catch (e: any) {
+    console.error('[daily-report] telegram error', e);
+    return NextResponse.json({ error: e?.message }, { status: 502 });
+  }
+  return NextResponse.json({ sent: true, kind: report.kind, ai: ai.note });
+}
