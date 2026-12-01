@@ -16,8 +16,10 @@ export const maxDuration = 30;
 const GEMINI_TIMEOUT_MS = 10_000;
 
 // מודל ראשי, ובמקרה של עומס/שגיאה — מודלים חלופיים לפי הסדר. הכל בתוך תקציב של 10 שניות.
-// gemini-2.5-flash אחרון: זה המודל שתרחיש Make כבר משתמש בו בהצלחה.
-const FALLBACK_MODELS = ['gemini-3.6-flash', 'gemini-2.5-flash'];
+// ניסיון 1.12.2026: 2.5-flash סגור למשתמשים חדשים (404), 3.6/3.8-flash בעומס (503, 3.8 נתקע ~9 שניות).
+// ברירת מחדל: 3.5-flash-lite. עקיפה בלי פריסת קוד: משתנה GEMINI_MODEL ב-Vercel.
+const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
+const FALLBACK_MODELS = ['gemini-3.6-flash'];
 
 async function callGemini(model: string, key: string, input: Record<string, unknown>, timeoutMs: number) {
   const controller = new AbortController();
@@ -51,7 +53,7 @@ async function callGemini(model: string, key: string, input: Record<string, unkn
 async function aiLayer(input: Record<string, unknown>): Promise<{ text: string | null; note: string }> {
   const key = process.env.GEMINI_API_KEY;
   if (!key) return { text: null, note: 'אין GEMINI_API_KEY' };
-  const primary = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+  const primary = process.env.GEMINI_MODEL || DEFAULT_MODEL;
   const models = [primary, ...FALLBACK_MODELS.filter(m => m !== primary)];
   const deadline = Date.now() + GEMINI_TIMEOUT_MS;
   const notes: string[] = [];
