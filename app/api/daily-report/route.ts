@@ -93,8 +93,12 @@ export async function GET(request: Request) {
   // הרשאה: Vercel Cron שולח Authorization: Bearer <CRON_SECRET> אוטומטית
   // trim: הגנה מרווח/ירידת שורה שנכנסו בטעות בהדבקה ב-Vercel או בטרמינל
   const secret = process.env.CRON_SECRET?.trim();
-  if (!secret) return NextResponse.json({ error: 'CRON_SECRET לא מוגדר' }, { status: 500 });
+  // שורת לוג בכל קריאה — כדי שאפשר יהיה לראות ב-Vercel אם ה-Cron רץ ומי קרא (cron/ידני)
+  const ua = request.headers.get('user-agent') || '';
+  console.log(`[daily-report] invoked by=${ua.includes('vercel-cron') ? 'cron' : 'manual'}`);
+  if (!secret) { console.error('[daily-report] CRON_SECRET missing'); return NextResponse.json({ error: 'CRON_SECRET לא מוגדר' }, { status: 500 }); }
   if ((request.headers.get('authorization') || '').trim() !== `Bearer ${secret}`) {
+    console.warn('[daily-report] unauthorized (secret mismatch)');
     return NextResponse.json({ error: 'unauthorized' }, { status: 401 });
   }
 

@@ -1,5 +1,5 @@
 {
   "crons": [
-    { "path": "/api/daily-report", "schedule": "30 5 * * *" }
+    { "path": "/api/daily-report", "schedule": "30 4 * * *" }
   ]
 }
