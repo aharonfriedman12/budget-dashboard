@@ -18,8 +18,10 @@ const GEMINI_TIMEOUT_MS = 10_000;
 // מודל ראשי, ובמקרה של עומס/שגיאה — מודלים חלופיים לפי הסדר. הכל בתוך תקציב של 10 שניות.
 // ניסיון 1.12.2026: 2.5-flash סגור למשתמשים חדשים (404), 3.6/3.8-flash בעומס (503, 3.8 נתקע ~9 שניות).
 // ברירת מחדל: 3.5-flash-lite. עקיפה בלי פריסת קוד: משתנה GEMINI_MODEL ב-Vercel.
-const DEFAULT_MODEL = 'gemini-3.5-flash-lite';
-const FALLBACK_MODELS = ['gemini-3.6-flash'];
+// 15.12.2026 (הסמל): 3.6-flash ראשי בשביל איכות כתיבה, lite כגיבוי. לניסיון ראשון מקסימום 6 שניות.
+const DEFAULT_MODEL = 'gemini-3.6-flash';
+const FALLBACK_MODELS = ['gemini-3.5-flash-lite'];
+const FIRST_ATTEMPT_MS = 6_000;
 
 async function callGemini(model: string, key: string, input: Record<string, unknown>, timeoutMs: number) {
   const controller = new AbortController();
@@ -31,7 +33,7 @@ async function callGemini(model: string, key: string, input: Record<string, unkn
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: AI_SYSTEM_PROMPT }] },
         contents: [{ role: 'user', parts: [{ text: JSON.stringify(input) }] }],
-        generationConfig: { temperature: 0.4, maxOutputTokens: 2048 },
+        generationConfig: { temperature: 0.8, maxOutputTokens: 2048 },
       }),
       signal: controller.signal,
     });
@@ -58,7 +60,7 @@ async function aiLayer(input: Record<string, unknown>): Promise<{ text: string |
   const deadline = Date.now() + GEMINI_TIMEOUT_MS;
   const notes: string[] = [];
   for (const model of models) {
-    const left = deadline - Date.now();
+    const left = Math.min(deadline - Date.now(), model === models[0] ? FIRST_ATTEMPT_MS : Infinity);
     if (left < 1500) { notes.push('timeout'); break; }
     try {
       const r = await callGemini(model, key, input, left);

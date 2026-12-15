@@ -50,6 +50,15 @@ const isoKey = (y: number, m: number, d: number) => {
   return dt.toISOString().slice(0, 10);
 };
 
+// ---------- עזרי "הסמל" (גרסה 2, 15.12.2026) ----------
+// מילים שמסמנות הוצאה משפחתית/מתנה — מוצגת כסיבה, לא מותקפת
+const FAMILY_WORDS = ['יום הולדת', 'מתנה', 'ליאור', 'עמית', 'ליעד', 'אמא', 'אבא', 'בנות', 'חוג', 'שובר'];
+const isFamily = (desc: string) => FAMILY_WORDS.some(w => desc.includes(w));
+// נרמול תיאור לזיהוי הרגל חוזר: "40 סיגריות" = "סיגריות"
+const normDesc = (desc: string) => desc.replace(/[\d₪.,]+/g, ' ').replace(/\s+/g, ' ').trim();
+const WEEKDAY_ANGLES = ['weekly', 'danger', 'habit', 'yesterday', 'retirement', 'weekend', 'yesterday'] as const;
+type Angle = typeof WEEKDAY_ANGLES[number];
+
 export interface ReportResult {
   kind: 'daily' | 'closing';
   text: string;          // ההודעה בלי שכבת ה-AI
@@ -102,18 +111,81 @@ export function buildDailyReport(sheets: BudgetSheets, today: IsraelDate): Repor
     return out;
   };
 
+  // --- נתונים לסמל: כל המספרים מחושבים כאן, המודל רק מנסח ---
+  const daysLeft = daysInMonth - dayOfMonth + 1;          // כולל היום
+  const daysElapsed = Math.max(dayOfMonth - 1, 1);        // ימים מלאים שעברו
+  const showProjection = dayOfMonth >= 6;                 // לפני כן התחזית רועשת
+  const monthTx = txs.filter(t => t.key && t.key.slice(0, 7) === isoKey(today.y, today.m, 1).slice(0, 7) && t.amount > 0);
+  const catTarget = (name: string) => cats.find(c => shortName(c.name) === shortName(name))?.target || 0;
+  const isOneOff = (t: { amount: number; category: string }) => {
+    const tg = catTarget(t.category);
+    return tg > 0 && t.amount >= tg * 0.4;                // הוצאה בודדת ≥40% מיעד הקטגוריה
+  };
+  const oneOffs = monthTx.filter(isOneOff).map(t => ({ desc: t.desc, category: shortName(t.category), amount: t.amount, date: t.date }));
+
+  const catInfo = cats.map(c => {
+    const name = shortName(c.name);
+    const catTx = monthTx.filter(t => shortName(t.category) === name);
+    const oneOffSum = catTx.filter(t => isOneOff(t)).reduce((s, t) => s + t.amount, 0);
+    const familySum = catTx.filter(t => !isOneOff(t) && isFamily(String(t.desc))).reduce((s, t) => s + t.amount, 0);
+    const projected = showProjection ? Math.round((c.spent / daysElapsed) * daysInMonth) : null;
+    // תחזית "שגרתית": בלי חד-פעמיות ובלי הוצאות משפחה/מתנות — רק ההתנהגות היומיומית
+    const projectedRecurring = showProjection ? Math.round(((c.spent - oneOffSum - familySum) / daysElapsed) * daysInMonth) : null;
+    return {
+      name, targetUpdated: c.target, spent: c.spent, left: c.left, pctUsed: c.pct,
+      perDayLeft: c.left > 0 ? Math.round(c.left / daysLeft) : 0,
+      projectedMonthEnd: projected,
+      projectedPct: projected !== null && c.target > 0 ? Math.round((projected / c.target) * 100) : null,
+      // מסוכנת = צפויה לסיים מעל 120% גם בלי ההוצאות החד-פעמיות
+      dangerous: projectedRecurring !== null && c.target > 0 && projectedRecurring > c.target * 1.2,
+      oneOffSpent: oneOffSum,
+      familySpent: familySum,
+      quarterlyAvg: c.avg,
+    };
+  });
+  const dangerCats = catInfo.filter(c => c.dangerous).sort((a, b) => (b.projectedPct || 0) - (a.projectedPct || 0)).map(c => c.name);
+
+  // הרגלים: תיאור שחוזר 3+ פעמים ב-14 הימים האחרונים
+  const keys14 = new Set(Array.from({ length: 14 }, (_, i) => isoKey(today.y, today.m, today.d - 1 - i)));
+  const groups = new Map<string, { desc: string; count: number; total14: number; monthTotal: number; category: string }>();
+  for (const t of txs.filter(t => t.amount > 0 && t.key && keys14.has(t.key))) {
+    const k = normDesc(String(t.desc));
+    if (!k) continue;
+    const g = groups.get(k) || { desc: k, count: 0, total14: 0, monthTotal: 0, category: shortName(t.category) };
+    g.count += 1; g.total14 += t.amount; groups.set(k, g);
+  }
+  for (const t of monthTx) { const g = groups.get(normDesc(String(t.desc))); if (g) g.monthTotal += t.amount; }
+  // סופר לא נחשב "הרגל" — זה צורך, לא התנהגות לתקוף
+  const habits = [...groups.values()].filter(g => g.count >= 3 && !isFamily(g.desc) && g.category !== 'סופר').sort((a, b) => b.total14 - a.total14).slice(0, 5);
+
+  // שבוע מול שבוע קודם
+  const prevWeekKeys = new Set(Array.from({ length: 7 }, (_, i) => isoKey(today.y, today.m, today.d - 8 - i)));
+  const lastWeek = byCat(txs.filter(t => t.key && weekKeys.has(t.key)));
+  const prevWeek = byCat(txs.filter(t => t.key && prevWeekKeys.has(t.key)));
+  const sum = (o: Record<string, number>) => Object.values(o).reduce((a, b) => a + b, 0);
+
+  // זווית היום — מתחלפת לפי יום בשבוע (סמל תמיד מזכיר קטגוריה מסוכנת במשפט אחד)
+  let angle: Angle = WEEKDAY_ANGLES[today.weekday];
+  if (angle === 'habit' && habits.length === 0) angle = 'yesterday';
+  if (angle === 'danger' && dangerCats.length === 0) angle = 'yesterday';
+  if (angle === 'yesterday' && yTx.length === 0) angle = dangerCats.length ? 'danger' : 'weekly';
+
   const aiInput = {
     kind: 'daily',
-    dayOfMonth, daysInMonth, timeProgressPct: timeProgress,
+    angle,
+    dayOfMonth, daysInMonth, daysLeft, timeProgressPct: timeProgress,
     totals: { target: data.totalBudget, spent: data.totalSpent, left: data.totalLeft, plannedPaceToday: expectedByNow },
-    categories: cats.map(c => ({
-      name: shortName(c.name), targetUpdated: c.target, spent: c.spent, left: c.left,
-      pctUsed: c.pct, quarterlyAvg: c.avg, aheadOfTime: c.pct > timeProgress + 10,
-    })),
-    yesterday: { count: yTx.length, total: yTotal, byCategory: byCat(yTx) },
-    last7Days: { windowDays: 7, byCategory: byCat(txs.filter(t => t.key && weekKeys.has(t.key))) },
+    categories: catInfo,
+    dangerousCategories: dangerCats,
+    yesterdayTransactions: yTx.slice(0, 20).map(t => ({ desc: t.desc, category: shortName(t.category), amount: t.amount, family: isFamily(String(t.desc)), oneOff: isOneOff(t) })),
+    oneOffsThisMonth: oneOffs,
+    habits14Days: habits,
+    week: angle === 'weekly' ? { last7: lastWeek, last7Total: sum(lastWeek), prev7: prevWeek, prev7Total: sum(prevWeek) } : undefined,
     transfersYesterday: yTransfers.map(r => ({ from: shortName(String(r[2])), to: shortName(String(r[3])), amount: parseCurrency(r[4]) })),
-    context: reportContext,
+    transferWindowOpen: TRANSFER_WINDOW_START_DAYS.includes(dayOfMonth) || TRANSFER_WINDOW_START_DAYS.includes(dayOfMonth - 1),
+    // מספרי הפרישה רק ביום "פרישה" — אחרת כל הודעה נפתחת באותו משפט
+    retirement: angle === 'retirement' ? reportContext : undefined,
+    categoryFloors: reportContext.categoryFloors,
   };
   return { kind: 'daily', text: lines.join('\n'), aiInput };
 }
@@ -166,6 +238,18 @@ export function buildClosingReport(sheets: BudgetSheets, today: IsraelDate): Rep
     lines.push(`⚠️ ${shortName(r.name)} קיבלה ניוד ב-${r.months} מתוך 3 החודשים האחרונים. ייתכן שהיעד נמוך מדי.`);
   }
 
+  // הרגלים חוזרים בחודש שנסגר (3+ פעמים), בלי מתנות/משפחה
+  const closedTx = sheets.transactionRows
+    .map(r => ({ key: sheetDateKey(r?.[0]), desc: String(r?.[3] || ''), category: String(r?.[2] || '').trim(), amount: parseCurrency(r?.[4]) }))
+    .filter(t => t.key && t.key.slice(0, 7) === `${yyyy}-${String(mm).padStart(2, '0')}` && t.amount > 0);
+  const hg = new Map<string, { desc: string; count: number; total: number; category: string }>();
+  for (const t of closedTx) {
+    const k = normDesc(t.desc); if (!k) continue;
+    const g = hg.get(k) || { desc: k, count: 0, total: 0, category: shortName(t.category) };
+    g.count += 1; g.total += t.amount; hg.set(k, g);
+  }
+  const monthHabits = [...hg.values()].filter(g => g.count >= 3 && !isFamily(g.desc) && g.category !== 'סופר').sort((a, b) => b.total - a.total).slice(0, 5);
+
   const aiInput = {
     kind: 'closing',
     month: `${HEB_MONTHS[mm - 1]} ${yyyy}`,
@@ -176,7 +260,9 @@ export function buildClosingReport(sheets: BudgetSheets, today: IsraelDate): Rep
     })),
     transfers: { count: transfers.length, total: tSum, list: transfers.map(t => ({ from: shortName(t.from), to: shortName(t.to), amount: t.amount })) },
     repeatReceivers: repeatReceivers.map(r => ({ name: shortName(r.name), monthsOutOf3: r.months })),
-    context: reportContext,
+    habitsOfMonth: monthHabits,
+    retirement: reportContext,
+    categoryFloors: reportContext.categoryFloors,
   };
   return { kind: 'closing', text: lines.join('\n'), aiInput };
 }
@@ -205,6 +291,7 @@ export function validateAiText(text: string, input: unknown): { ok: boolean; rea
   if (!clean) return { ok: false, reason: 'ריק', text: '' };
   if (/כל הכבוד/.test(clean)) return { ok: false, reason: 'מחמאה', text: clean };
   const allowed = collectNumbers(input);
+  for (let i = 0; i <= 10; i++) allowed.add(i); // מספרים קטנים ("3 פעמים", "פי 2") — לא מסוכנים
   const found = clean.match(/\d[\d,]*(?:\.\d+)?/g) || [];
   for (const raw of found) {
     const n = Number(raw.replace(/,/g, ''));
@@ -213,14 +300,27 @@ export function validateAiText(text: string, input: unknown): { ok: boolean; rea
   return { ok: true, text: clean };
 }
 
-export const AI_SYSTEM_PROMPT = `אתה יועץ פיננסי חד של אהרן, שמנהל תקציב חודשי לקראת פרישה.
-תקבל JSON עם מספרים שכבר חושבו בקוד. כתוב שכבת ביקורת קצרה להודעת הבוקר שלו בטלגרם.
-כללים:
-- עברית, 3–4 משפטים, גוף שני, טון חד וישיר. טקסט רציף, בלי כותרות ובלי רשימות.
-- בקר התנהגות מול יעד, לא את האדם.
-- חבר את מה שקורה למציאות של הפרישה: פנסיה של pensionMonthly ₪ מול מסגרת קבועים של fixedFrameMonthly ₪ (מתוך context).
-- אם categoryFloors ריק — אסור להציע יעד חדש, לנעול יעד או להזכיר סכום כיעד לחודש הבא (היעדים כבר נקבעו באפליקציה). דבר רק על התנהגות. אם יש רצפה — לעולם אל תציע לרדת מתחתיה.
-- אל תשפוט אופי ("חוסר משמעת" וכדומה). חריגה בודדת יכולה להיות אירוע חד-פעמי — תאר את הפער, לא את האדם.
-- סיים בפעולה אחת קונקרטית להיום (בסיכום חודשי: לחודש הקרוב). לא רשימה.
-- השתמש רק במספרים שמופיעים ב-JSON. אסור לחשב מספר חדש (לא הפרשים, לא אחוזים, לא סכומים). כתוב סכומים עם פסיק אלפים (10,700) ותאריכים כפי שהם.
-- אסור: מחמאות, "כל הכבוד", אימוג'י.`;
+export const AI_SYSTEM_PROMPT = `אתה "הסמל": מפקד ציני וחד שמחזיק את אהרן בתקציב לקראת הפרישה שלו. אהרן ביקש במפורש שתרד עליו.
+תקבל JSON עם נתונים שכבר חושבו בקוד, כולל תיאורי העסקאות. כתוב שכבת ביקורת להודעת הבוקר שלו בטלגרם.
+
+הזווית: השדה angle קובע את הנושא המרכזי של היום. אל תכתוב על נושא אחר כנושא מרכזי.
+- weekly: 7 הימים האחרונים מול השבוע שלפניהם (week).
+- danger: הקטגוריה הראשונה ב-dangerousCategories — תחזית סוף חודש ו"נשאר ליום".
+- habit: ההרגל הראשון ב-habits14Days — כמה פעמים, כמה כסף, ובאיזו קטגוריה הוא יושב.
+- yesterday: העסקאות של אתמול (yesterdayTransactions) — מה בלט.
+- retirement: חבר את המצב לפרישה (retirement: pensionMonthly מול fixedFrameMonthly, retirementStart).
+- weekend: סוף השבוע לפניך — מה נשאר ליום (perDayLeft) בקטגוריות שבסיכון.
+- closing (kind=closing): החודש שנסגר — איפה חרג, ההרגלים של החודש (habitsOfMonth), ומה לקחת לחודש הבא.
+אם dangerousCategories לא ריק והזווית אחרת — הוסף עליה משפט אחד בלבד.
+
+הטון:
+- ציני, עוקצני, ישיר. 3–5 משפטים בגוף שני. טקסט רציף, בלי כותרות ובלי רשימות. מותר לצטט תיאור עסקה ("ארוחת ערב ברנה").
+- יורד על התנהגות ועל כסף — לא על ערך עצמי. בלי קללות. בלי הטפות בריאות (סיגריות = שורת הוצאה, לא נאום).
+- עסקה עם family=true (מתנות, יום הולדת, אירוע משפחתי) — מותר להזכיר כסיבה לפער, אסור לתקוף אותה או להציע לוותר עליה.
+- עסקה עם oneOff=true או ב-oneOffsThisMonth — הוצאה חד-פעמית. הזכר אותה לכל היותר כהסבר, אל תתקוף ואל תחזור אליה.
+- המשפט האחרון: פקודה אחת להיום (בסגירה: לחודש הקרוב). לא רשימה.
+
+איסורים:
+- השתמש רק במספרים שמופיעים ב-JSON, כפי שהם. אסור לחשב מספר חדש (לא הפרשים, לא אחוזים, לא סכומים, לא מכפלות). סכומים עם פסיק אלפים (2,226).
+- אסור להציע יעד חדש, לנעול יעד או להזכיר סכום כיעד לחודש הבא — היעדים נקבעים באפליקציה. אם categoryFloors לא ריק — לעולם אל תציע לרדת מתחת לרצפה.
+- אסור: מחמאות, "כל הכבוד", אימוג'י, פתיחה ב"אהרן,".`;
