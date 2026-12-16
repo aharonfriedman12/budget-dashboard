@@ -11,9 +11,10 @@ import {
 //   ?dry=1               מחזיר את ההודעה כ-JSON בלי לשלוח לטלגרם
 //   ?mode=daily|closing  כופה סוג הודעה (לבדיקה)
 export const dynamic = 'force-dynamic';
-export const maxDuration = 30;
+export const maxDuration = 45;
 
-const GEMINI_TIMEOUT_MS = 10_000;
+// 16.12.2026: התקציב הוגדל ל-20 שניות (Cron — אין משתמש שמחכה), כדי שיישאר זמן לגיבוי ולתיקון
+const GEMINI_TIMEOUT_MS = 20_000;
 
 // מודל ראשי, ובמקרה של עומס/שגיאה — מודלים חלופיים לפי הסדר. הכל בתוך תקציב של 10 שניות.
 // ניסיון 1.12.2026: 2.5-flash סגור למשתמשים חדשים (404), 3.6/3.8-flash בעומס (503, 3.8 נתקע ~9 שניות).
@@ -21,9 +22,9 @@ const GEMINI_TIMEOUT_MS = 10_000;
 // 15.12.2026 (הסמל): 3.6-flash ראשי בשביל איכות כתיבה, lite כגיבוי. לניסיון ראשון מקסימום 6 שניות.
 const DEFAULT_MODEL = 'gemini-3.6-flash';
 const FALLBACK_MODELS = ['gemini-3.5-flash-lite'];
-const FIRST_ATTEMPT_MS = 6_000;
+const FIRST_ATTEMPT_MS = 8_000;
 
-async function callGemini(model: string, key: string, input: Record<string, unknown>, timeoutMs: number) {
+async function callGemini(model: string, key: string, input: Record<string, unknown>, timeoutMs: number, correction?: string) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -32,7 +33,7 @@ async function callGemini(model: string, key: string, input: Record<string, unkn
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
       body: JSON.stringify({
         systemInstruction: { parts: [{ text: AI_SYSTEM_PROMPT }] },
-        contents: [{ role: 'user', parts: [{ text: JSON.stringify(input) }] }],
+        contents: [{ role: 'user', parts: [{ text: JSON.stringify(input) + (correction ? `\n\n${correction}` : '') }] }],
         generationConfig: { temperature: 0.8, maxOutputTokens: 2048 },
       }),
       signal: controller.signal,
@@ -52,31 +53,46 @@ async function callGemini(model: string, key: string, input: Record<string, unkn
   }
 }
 
-async function aiLayer(input: Record<string, unknown>): Promise<{ text: string | null; note: string }> {
+async function aiLayer(input: Record<string, unknown>): Promise<{ text: string | null; note: string; short: string }> {
   const key = process.env.GEMINI_API_KEY;
-  if (!key) return { text: null, note: 'אין GEMINI_API_KEY' };
+  if (!key) return { text: null, note: 'אין GEMINI_API_KEY', short: 'אין מפתח' };
   const primary = process.env.GEMINI_MODEL || DEFAULT_MODEL;
   const models = [primary, ...FALLBACK_MODELS.filter(m => m !== primary)];
   const deadline = Date.now() + GEMINI_TIMEOUT_MS;
   const notes: string[] = [];
+  let short = '';
   for (const model of models) {
-    const left = Math.min(deadline - Date.now(), model === models[0] ? FIRST_ATTEMPT_MS : Infinity);
-    if (left < 1500) { notes.push('timeout'); break; }
-    try {
-      const r = await callGemini(model, key, input, left);
-      if (r.status !== 200 || !r.raw) {
-        notes.push(`${model} ${r.status}${r.msg ? ` (${r.msg})` : ''}`);
-        continue; // מנסים את המודל הבא
+    // עד 2 ניסיונות לכל מודל: רגיל, ואם נזרק בגלל מספר שלא בקלט — פעם אחת עם תיקון
+    let correction: string | undefined;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const cap = model === models[0] && attempt === 0 ? FIRST_ATTEMPT_MS : Infinity;
+      const left = Math.min(deadline - Date.now(), cap);
+      if (left < 1500) { notes.push('timeout'); short ||= 'זמן'; break; }
+      try {
+        const r = await callGemini(model, key, input, left, correction);
+        if (r.status !== 200 || !r.raw) {
+          notes.push(`${model} ${r.status}${r.msg ? ` (${r.msg})` : ''}`);
+          short = r.status === 503 ? 'עומס בג׳מיני' : `ג׳מיני ${r.status}`;
+          break; // למודל הבא
+        }
+        const check = validateAiText(r.raw, input);
+        if (check.ok) return { text: check.text, note: model === primary && !correction ? 'ok' : `ok (${model}${correction ? ', אחרי תיקון' : ''})`, short: '' };
+        notes.push(`${model}: ${check.reason}`);
+        short = 'מספר שלא בנתונים';
+        if (attempt === 0 && check.reason?.startsWith('מספר')) {
+          correction = `תיקון: בטקסט הקודם שלך הופיע ${check.reason}. כתוב מחדש את כל הטקסט, והשתמש רק במספרים שמופיעים ב-JSON.`;
+          continue;
+        }
+        break;
+      } catch (e: any) {
+        const timedOut = e?.name === 'AbortError';
+        notes.push(timedOut ? `${model} timeout` : `${model} error: ${e?.message}`);
+        short = timedOut ? 'ג׳מיני לא ענה בזמן' : 'שגיאת ג׳מיני';
+        break; // למודל הבא (קודם היה עוצר כאן — באג, 16.12)
       }
-      const check = validateAiText(r.raw, input);
-      if (!check.ok) return { text: null, note: `שכבת AI נזרקה (${model}): ${check.reason}` };
-      return { text: check.text, note: model === primary ? 'ok' : `ok (${model})` };
-    } catch (e: any) {
-      notes.push(e?.name === 'AbortError' ? `${model} timeout` : `${model} error: ${e?.message}`);
-      break;
     }
   }
-  return { text: null, note: `Gemini: ${notes.join(' | ')}` };
+  return { text: null, note: `Gemini: ${notes.join(' | ')}`, short: short || 'לא ידוע' };
 }
 
 async function sendTelegram(text: string) {
@@ -126,7 +142,9 @@ export async function GET(request: Request) {
   }
 
   const ai = await aiLayer(report.aiInput);
-  const text = [report.text, ...(ai.text ? ['', `🧠 ${ai.text}`] : []), '', `🔗 ${DASHBOARD_URL}`].join('\n');
+  // כשהסמל לא מדווח — שורה קצרה עם הסיבה, כדי שלא נצטרך לוגים (ב-Hobby נשמרים שעה בלבד)
+  const aiPart = ai.text ? ['', `🧠 ${ai.text}`] : ['', `⚙️ הסמל לא דיווח הבוקר (${ai.short})`];
+  const text = [report.text, ...aiPart, '', `🔗 ${DASHBOARD_URL}`].join('\n');
   console.log(`[daily-report] kind=${report.kind} ai=${ai.note}`);
 
   if (dry) return NextResponse.json({ kind: report.kind, ai: ai.note, text, aiInput: report.aiInput });
