@@ -34,11 +34,13 @@ export function israelDate(date = new Date()): IsraelDate {
   return { y: Number(get('year')), m: Number(get('month')), d: Number(get('day')), weekday };
 }
 
-// תאריך מהגיליון (dd/mm/yyyy או מספר סידורי של Sheets) -> 'YYYY-MM-DD'
+// תאריך מהגיליון (dd/mm/yyyy, yyyy-mm-dd או מספר סידורי של Sheets) -> 'YYYY-MM-DD'
 export function sheetDateKey(val: unknown): string | null {
   const s = String(val ?? '').trim();
   const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
   if (m) return `${m[3]}-${m[2].padStart(2, '0')}-${m[1].padStart(2, '0')}`;
+  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) return `${iso[1]}-${iso[2].padStart(2, '0')}-${iso[3].padStart(2, '0')}`;
   if (/^\d{5}$/.test(s)) {
     const dt = new Date(Date.UTC(1899, 11, 30) + Number(s) * 86400000);
     return dt.toISOString().slice(0, 10);

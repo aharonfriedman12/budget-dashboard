@@ -79,11 +79,24 @@ export async function fetchBudgetSheets(): Promise<BudgetSheets> {
     const v = (i: number) => (response.data.valueRanges?.[i]?.values || []) as SheetRows;
     return {
       summaryRows: v(0),
-      transactionRows: v(1),
+      transactionRows: normalizeDates(v(1)),
       targetRows: v(2),
       archiveRows: v(3).slice(1),
-      transferRows: v(4).slice(1),
+      transferRows: normalizeDates(v(4).slice(1)),
     };
+}
+
+// תאריך בעמודה A יכול להגיע מעוצב כ-dd/mm/yyyy או כ-yyyy-mm-dd (כשהתא לא קיבל עיצוב תאריך —
+// Make כותב "YYYY-MM-DD" והגיליון מציג אותו כך). מנרמלים ל-dd/mm/yyyy כדי שכל הקוד יראה פורמט אחד.
+// (באג 19.12.2026: שלוש הוצאות מבודפשט לא נספרו ב"אתמול" ולא הופיעו ברשימות העסקאות.)
+export function normalizeSheetDate(val: unknown): unknown {
+  const s = String(val ?? '').trim();
+  const iso = s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+  if (iso) return `${iso[3].padStart(2, '0')}/${iso[2].padStart(2, '0')}/${iso[1]}`;
+  return val;
+}
+function normalizeDates(rows: SheetRows): SheetRows {
+  return rows.map(r => (r && r.length ? [normalizeSheetDate(r[0]), ...r.slice(1)] : r)) as SheetRows;
 }
 
 // כל החישובים של הדשבורד. הדוח היומי משתמש באותה פונקציה — אין חישוב מקביל.
