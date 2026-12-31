@@ -79,6 +79,7 @@ H2: =ARRAYFORMULA(IF(A2:A="",, IF(G2:G<EOMONTH(TODAY(),-1)+1, "סגור", IF(G2:
 טלגרם Watch Updates ← **מסנן "רק אני"** (chat ID של אהרון) ← Gemini 2.5 Flash (סיווג ל-JSON: type EXPENSE/QUERY, expenses[{category, description, amount}], coach_message) ← Parse JSON (מנקה ```json) ← Router:
 - **Expense:** Iterator ← Sheets Add a Row (תאריך = `formatDate(now)`) ← Array aggregator ← טלגרם: "✅ נרשם: {תיאורים} / 📂 {קטגוריות} / 💰 ₪{סכום}"
 - **Query:** Sheets Get Range `סיכום_מצב!A1:F6` ← Text aggregator (שורה לכל קטגוריה) ← Gemini (מנסח תשובה מהמספרים, בלי לחשב מחדש, + קישור לדשבורד) ← טלגרם
+- **מטבע חוץ (מ-31.12.2026):** כל מטבע שאינו שקל מומר לשקלים בפרומפט. זלוטי בשער קבוע של 0.80; לשאר המטבעות Gemini משתמש בשער שהוא מכיר. הסכום המקורי נכתב בסוגריים בסוף התיאור. כשנוסעים למדינה חדשה, כדאי להוסיף לפרומפט שער קבוע למטבע שלה.
 - הגדרות: **Store incomplete executions = Yes** (שגיאה לא מכבה את התרחיש).
 - עלות: ~9 קרדיטים להודעה (~300/חודש מתוך 1,000 בחבילה החינמית). **מגבלה: 2 תרחישים פעילים, שניהם תפוסים** (Budget Tracker + הזמנות אתר).
 
